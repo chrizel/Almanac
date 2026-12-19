@@ -253,8 +253,38 @@ function nextEvent(icsText, now) {
   };
 }
 
+// Display payload used by Almanac SF. Keep the original nextEvent API intact.
+// An ongoing appointment remains visible until its actual end, as with the phone calendar.
+function nextDisplayEvent(icsText, now, showAllDay) {
+  var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  var tomorrow = addDays(today, 1);
+  var afterTomorrow = addDays(today, 2);
+  var candidates = [];
+  parseEvents(icsText).forEach(function(ev) {
+    if (!ev.start || ev.cancelled || (ev.allDay && !showAllDay)) return;
+    var duration = ev.end && ev.end.getTime() > ev.start.getTime() ?
+      ev.end.getTime() - ev.start.getTime() : ev.allDay ? DAY_MS : 5 * 60000;
+    var allDayDays = Math.max(1, Math.round(duration / DAY_MS));
+    var windowStart = now.getTime() - (ev.allDay ? (allDayDays + 1) * DAY_MS : duration);
+    expandOccurrences(ev, windowStart, afterTomorrow.getTime() - 1).forEach(function(t) {
+      var end = ev.allDay ? addDays(t, allDayDays).getTime() : t.getTime() + duration;
+      if (end <= now.getTime()) return;
+      var day = t < tomorrow ? 0 : 1;
+      var d = day === 0 ? today : tomorrow;
+      candidates.push({day:day, date:d.getFullYear()*10000+(d.getMonth()+1)*100+d.getDate(),
+        startMin:t.getHours()*60+t.getMinutes(), start:t.getTime(), end:Math.floor(end/1000),
+        title:ev.summary || '', location:ev.location || '', allDay:!!ev.allDay});
+    });
+  });
+  candidates.sort(function(a,b) {
+    return a.day-b.day || Number(a.allDay)-Number(b.allDay) || a.start-b.start;
+  });
+  return candidates[0] || null;
+}
+
 module.exports = {
   nextEvent: nextEvent,
+  nextDisplayEvent: nextDisplayEvent,
   parseEvents: parseEvents,
   expandOccurrences: expandOccurrences,
   parseIcsDate: parseIcsDate

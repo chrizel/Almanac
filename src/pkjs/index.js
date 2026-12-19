@@ -3,8 +3,18 @@ var WEATHER_POLL_MINUTES = 30;
 var Clay = require('@rebble/clay');
 var clayConfig = require('./config');
 var clay = new Clay(clayConfig, null, { autoHandleEvents: false });
-var messageKeys = require('message_keys');
+var nativeCalendar = require('./native-calendar');
 var ics = require('./ics');
+var weatherGeneration = 0;
+var calendarSubscription = null;
+var calendarGeneration = 0;
+var calendarStarting = false;
+var activeCalendarSource = null;
+var activeFeedUrl = '';
+var lastFeedText = null;
+var feedInFlight = false;
+var latestCalendarInstances = null;
+var displayedCalendarNames = [];
 
 var xhrRequest = function (url, type, callback) {
   var xhr = new XMLHttpRequest();
@@ -72,13 +82,14 @@ function conditionFromWmo(code) {
   return 2;
 }
 
-// "2026-08-15T06:21" (local, timezone=auto) -> minutes since midnight
-function minutesFromIso(isoString) {
-  var parts = isoString.split('T')[1].split(':');
-  return parseInt(parts[0], 10) * 60 + parseInt(parts[1], 10);
+// Unix seconds -> watch/phone local clock minutes.
+function localMinutes(seconds) {
+  var date = new Date(seconds * 1000);
+  return date.getHours() * 60 + date.getMinutes();
 }
 
-function locationSuccess(pos) {
+function locationSuccess(pos, generation) {
+  if (generation !== weatherGeneration) return;
   var lat = pos.coords.latitude;
   var lon = pos.coords.longitude;
 
@@ -87,10 +98,11 @@ function locationSuccess(pos) {
     '&current=temperature_2m,weather_code' +
     '&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset' +
     '&temperature_unit=' + getTempUnit() +
-    '&timezone=auto' +
+    '&timezone=auto&timeformat=unixtime' +
     '&forecast_days=1';
 
   xhrRequest(weatherUrl, 'GET', function (weatherResp) {
+    if (generation !== weatherGeneration) return;
     if (!weatherResp) {
       console.log('Weather request failed');
       return;
@@ -98,13 +110,19 @@ function locationSuccess(pos) {
     var w;
     try {
       w = JSON.parse(weatherResp);
+      if (!w.current || !w.daily || !w.daily.temperature_2m_max || !w.daily.temperature_2m_min ||
+          !w.daily.sunrise || !w.daily.sunset ||
+          [w.current.temperature_2m, w.current.weather_code, w.daily.temperature_2m_max[0],
+           w.daily.temperature_2m_min[0], w.daily.sunrise[0], w.daily.sunset[0]].some(function (v) {
+             return typeof v !== 'number' || !isFinite(v);
+           })) return;
       enqueueSend({
         'TEMPERATURE': Math.round(w.current.temperature_2m),
         'TEMP_HIGH': Math.round(w.daily.temperature_2m_max[0]),
         'TEMP_LOW': Math.round(w.daily.temperature_2m_min[0]),
         'CONDITION': conditionFromWmo(w.current.weather_code),
-        'SUNRISE_MIN': minutesFromIso(w.daily.sunrise[0]),
-        'SUNSET_MIN': minutesFromIso(w.daily.sunset[0])
+        'SUNRISE_MIN': localMinutes(w.daily.sunrise[0]),
+        'SUNSET_MIN': localMinutes(w.daily.sunset[0])
       }, 'weather');
     } catch (e) {
       console.log('Weather parse error: ' + e);
@@ -117,14 +135,46 @@ function locationError(err) {
 }
 
 function getWeather() {
-  navigator.geolocation.getCurrentPosition(
-    locationSuccess,
-    locationError,
-    { timeout: 15000, maximumAge: WEATHER_POLL_MINUTES * 60 * 1000 }
-  );
+  var generation = ++weatherGeneration;
+  var place = String(getClaySetting('WeatherLocation') || '').trim();
+  function use(lat, lon) {
+    if (generation !== weatherGeneration) return;
+    if (typeof lat === 'number' && typeof lon === 'number' &&
+        isFinite(lat) && isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+      locationSuccess({coords: {latitude: lat, longitude: lon}}, generation);
+    } else console.log('Invalid weather coordinates');
+  }
+  if (!place) {
+    navigator.geolocation.getCurrentPosition(function (pos) {
+      use(pos.coords.latitude, pos.coords.longitude);
+    }, locationError, {timeout: 15000, maximumAge: WEATHER_POLL_MINUTES * 60 * 1000});
+    return;
+  }
+  var coords = place.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+  if (coords) { use(Number(coords[1]), Number(coords[2])); return; }
+  var cached;
+  try { cached = JSON.parse(localStorage.getItem('weather-place')); } catch (e) {}
+  if (cached && cached.place === place) { use(cached.lat, cached.lon); return; }
+  var compact = place.replace(/\s/g, '').toUpperCase();
+  var postcode = /^(?:[A-Z]{1,2}[0-9][0-9A-Z]?[0-9][A-Z]{2}|GIR0AA)$/.test(compact);
+  var url = postcode
+    ? 'https://api.postcodes.io/postcodes/' + encodeURIComponent(compact)
+    : 'https://geocoding-api.open-meteo.com/v1/search?count=10&language=en&name=' + encodeURIComponent(place);
+  xhrRequest(url, 'GET', function (resp) {
+    if (generation !== weatherGeneration) return;
+    try {
+      var data = JSON.parse(resp);
+      var result = postcode ? data.result : (data.results || [])[0];
+      if (!result || !isFinite(result.latitude) || !isFinite(result.longitude)) {
+        console.log('Weather location not found'); return;
+      }
+      localStorage.setItem('weather-place', JSON.stringify({place: place, lat: result.latitude, lon: result.longitude}));
+      use(result.latitude, result.longitude);
+    } catch (e) { console.log('Weather location lookup failed'); }
+  });
 }
 
-// ---- Calendar (ICS) ----
+// ---- Native telephone calendar ----
 
 function utf8ByteLength(s) {
   var bytes = 0;
@@ -143,7 +193,7 @@ function utf8ByteLength(s) {
 function truncate(s, n, maxBytes) {
   s = String(s || '');
   if (s.length > n) s = s.slice(0, n);
-  while (utf8ByteLength(s) > maxBytes) s = s.slice(0, -1);
+  while (s.length && (utf8ByteLength(s) > maxBytes || /[\uD800-\uDBFF]$/.test(s))) s = s.slice(0, -1);
   return s;
 }
 
@@ -152,37 +202,150 @@ function sendEvent(ev) {
     'EVENT_DAY': ev ? ev.day : -1,
     'EVENT_START_MIN': ev ? ev.startMin : 0,
     'EVENT_TITLE': ev ? truncate(ev.title, 24, 27) : '',
-    'EVENT_LOCATION': ev ? truncate(ev.location, 24, 27) : ''
+    'EVENT_LOCATION': ev ? truncate(ev.location, 24, 27) : '',
+    'EVENT_DATE': ev ? ev.date : 0,
+    'EVENT_ALL_DAY': ev && ev.allDay ? 1 : 0,
+    'EVENT_END': ev ? ev.end : 0
   }, 'event');
 }
 
-function getCalendar() {
-  var url = getClaySetting('IcsUrl');
-  url = url ? String(url).trim() : '';
-  if (!url) {
-    sendEvent(null);
-    return;
-  }
-  url = url.replace(/^webcal:\/\//i, 'https://');
+function readCalendarList(key) {
+  try {
+    var value = JSON.parse(localStorage.getItem(key));
+    return Array.isArray(value) ? value : [];
+  } catch (e) { return []; }
+}
 
-  xhrRequest(url, 'GET', function (resp) {
-    if (!resp) {
-      console.log('ICS request failed');
-      sendEvent(null);
-      return;
-    }
-    var ev = null;
-    try {
-      ev = ics.nextEvent(resp, new Date());
-    } catch (e) {
-      console.log('ICS parse error: ' + e);
-    }
-    sendEvent(ev);
+function getCalendarChoices() {
+  return readCalendarList('calendar-choice-by-name').filter(function(c) {
+    return c && typeof c.name === 'string' && typeof c.enabled === 'boolean';
   });
 }
 
-// Weather and calendar fire from the same triggers but run independently —
-// a slow or failing ICS fetch never blocks the weather send.
+function includeNewCalendars() {
+  var v = getClaySetting('CalendarIncludeNew');
+  return !(v === false || v === 0 || v === '0' || v === 'false');
+}
+
+function rememberCalendarNames(instances) {
+  var previous = readCalendarList('known-calendars');
+  var names = nativeCalendar.discoverNames(instances, previous);
+  if (JSON.stringify(names) !== JSON.stringify(previous)) {
+    localStorage.setItem('known-calendars', JSON.stringify(names));
+  }
+}
+
+function showAllDayEvents() {
+  var v = getClaySetting('ShowAllDay');
+  return v === true || v === 1 || v === '1' || v === 'true';
+}
+
+function sendFilteredEvent() {
+  if (latestCalendarInstances !== null) {
+    sendEvent(nativeCalendar.nextEvent(latestCalendarInstances, new Date(),
+      getCalendarChoices(), includeNewCalendars(), showAllDayEvents()));
+  }
+}
+
+function resetCalendarSource() {
+  ++calendarGeneration;
+  if (calendarSubscription) calendarSubscription.unsubscribe();
+  calendarSubscription = null;
+  calendarStarting = false;
+  latestCalendarInstances = null;
+  lastFeedText = null;
+  feedInFlight = false;
+}
+
+function getFeedUrl() {
+  var url = String(getClaySetting('IcsUrl') || '').trim().replace(/^webcal:\/\//i, 'https://');
+  // Subscription URLs frequently contain private tokens. Never send them over plain HTTP.
+  return /^https:\/\/[^/\s]+(?:\/|$)/i.test(url) && !/\s/.test(url) ? url : '';
+}
+
+function sendFeedEvent() {
+  if (lastFeedText !== null) {
+    try { sendEvent(ics.nextDisplayEvent(lastFeedText, new Date(), showAllDayEvents())); }
+    catch (e) { console.log('Unable to parse iCal feed'); sendEvent(null); }
+  }
+}
+
+function getFeedCalendar(url) {
+  if (!url) { sendEvent(null); return; }
+  sendFeedEvent();
+  if (feedInFlight) return;
+  feedInFlight = true;
+  var generation = calendarGeneration;
+  xhrRequest(url, 'GET', function(resp) {
+    if (generation !== calendarGeneration || activeCalendarSource !== 'ics' || activeFeedUrl !== url) return;
+    feedInFlight = false;
+    if (typeof resp !== 'string' || !/^\s*(?:\uFEFF)?BEGIN:VCALENDAR\s*$/m.test(resp)) {
+      console.log('iCal feed unavailable; check the URL and network permission');
+      lastFeedText = null;
+      sendEvent(null);
+      return;
+    }
+    lastFeedText = resp;
+    sendFeedEvent();
+  });
+}
+
+function getCalendar() {
+  var enabled = getClaySetting('CalendarEnabled');
+  var source = enabled === false || enabled === 0 || enabled === '0' || enabled === 'false'
+    ? 'off' : String(getClaySetting('CalendarSource')) === '0' ? 'native' : 'ics';
+  var url = source === 'ics' ? getFeedUrl() : '';
+  if (source !== activeCalendarSource || url !== activeFeedUrl) {
+    resetCalendarSource();
+    // Clear cached information when changing sources, including a different feed URL.
+    // On initial native launch, let the existing calendar cache show until the first update.
+    if (activeCalendarSource !== null || source !== 'native') sendEvent(null);
+    activeCalendarSource = source;
+    activeFeedUrl = url;
+  }
+  if (source === 'off') { sendEvent(null); return; }
+  if (source === 'ics') { getFeedCalendar(url); return; }
+  if (calendarSubscription) { sendFilteredEvent(); return; }
+  if (calendarStarting) return;
+  if (typeof Pebble.subscribeToSource !== 'function') {
+    console.log('Native calendar API unavailable; update Rockpool');
+    return;
+  }
+  var generation = ++calendarGeneration;
+  calendarStarting = true;
+  try {
+    var subscription = Pebble.subscribeToSource({
+      category: 'calendar', item: 'event', limit: 200,
+      properties: ['name', 'location', 'starts_at', 'ends_at', 'all_day', 'calendar'],
+      onData: function (data) {
+        if (generation !== calendarGeneration) return;
+        if (!data || !Array.isArray(data.instances)) return;
+        latestCalendarInstances = data.instances;
+        rememberCalendarNames(data.instances);
+        sendFilteredEvent();
+      },
+      onError: function (error) {
+        if (generation !== calendarGeneration) return;
+        console.log('Native calendar unavailable: ' + (error && error.code || 'unknown'));
+        // Retry on the next watch refresh; never log event details.
+        ++calendarGeneration;
+        if (calendarSubscription) calendarSubscription.unsubscribe();
+        calendarSubscription = null;
+        calendarStarting = false;
+        latestCalendarInstances = null;
+        if (error && error.code === 'PERMISSION_DENIED') sendEvent(null);
+      }
+    });
+    if (generation === calendarGeneration) {
+      calendarSubscription = subscription;
+      calendarStarting = false;
+    } else if (subscription) subscription.unsubscribe();
+  } catch (e) {
+    calendarStarting = false;
+    console.log('Unable to subscribe to phone calendar');
+  }
+}
+
 function refreshAll() {
   getWeather();
   getCalendar();
@@ -198,19 +361,61 @@ Pebble.addEventListener('appmessage', function (e) {
   refreshAll();
 });
 
+// The list is rebuilt on each settings page open. The stable mapping is the
+// calendar name, not a checkbox position: names can appear/reorder at any time.
+function safeCalendarLabel(name) {
+  return name.replace(/[<>&$]/g, function(c) {
+    return {'<':'＜','>':'＞','&':'＆','$':'＄'}[c];
+  });
+}
+
 Pebble.addEventListener('showConfiguration', function () {
+  displayedCalendarNames = nativeCalendar.discoverNames([], readCalendarList('known-calendars'));
+  clay.config = JSON.parse(JSON.stringify(clayConfig));
+  var section = clay.config[2].items;
+  var groupIndex = section.findIndex(function(item){return item.messageKey === 'CalendarChoices';});
+  if (displayedCalendarNames.length) {
+    var choices = getCalendarChoices();
+    var flags = displayedCalendarNames.map(function(name){
+      return nativeCalendar.isIncluded(name, choices, includeNewCalendars());
+    });
+    section[groupIndex].options = displayedCalendarNames.map(safeCalendarLabel);
+    section[groupIndex].defaultValue = flags;
+    // Clay gives persisted settings precedence over defaults. Remap them now.
+    clay.setSettings('CalendarChoices', flags);
+  } else {
+    section.splice(groupIndex, 1, {
+      type: 'heading', defaultValue: 'No calendars discovered yet'
+    });
+  }
   Pebble.openURL(clay.generateUrl());
 });
 
-// Clay is not auto-handling events so we can strip the JS-only settings
-// from the AppMessage: a long ICS URL overflows the watch's 256-byte inbox
-// and the whole settings message gets dropped.
+// Persist phone-only settings, then send ONLY display settings to the watch.
 Pebble.addEventListener('webviewclosed', function (e) {
   if (!e || !e.response) return;
-  // getSettings() persists to localStorage and returns the message keyed by number
-  var settings = clay.getSettings(e.response);
-  delete settings[messageKeys.IcsUrl];
-  delete settings[messageKeys.TempUnit];
-  enqueueSend(settings, 'settings');
-  refreshAll();
+  try {
+    var raw = clay.getSettings(e.response, false);
+    var flags = raw.CalendarChoices && raw.CalendarChoices.value;
+    if (Array.isArray(flags) && flags.length === displayedCalendarNames.length &&
+        flags.every(function(v){return typeof v === 'boolean';})) {
+      var choices = getCalendarChoices().filter(function(c){
+        return displayedCalendarNames.indexOf(c.name) === -1;
+      });
+      displayedCalendarNames.forEach(function(name, i){
+        choices.push({name: name, enabled: flags[i]});
+      });
+      localStorage.setItem('calendar-choice-by-name', JSON.stringify(choices));
+    }
+    var watchSettings = {};
+    ['PrimaryColor','BackgroundColor','ForegroundColor','Language','TopLeft','SwapBlocks'].forEach(function(key){
+      if (Object.prototype.hasOwnProperty.call(raw,key)) watchSettings[key] = raw[key];
+    });
+    if (Object.keys(watchSettings).length) {
+      enqueueSend(Clay.prepareSettingsForAppMessage(watchSettings), 'settings');
+    }
+    refreshAll();
+  } catch (err) {
+    console.log('Unable to save watchface settings');
+  }
 });

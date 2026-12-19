@@ -208,4 +208,12 @@ r = ics.nextEvent([
 ].join('\r\n'), new Date(2026, 7, 16, 12, 0)); // Sunday -> tomorrow Monday 14:00
 eq('edge: 7-year-old weekly rule', r, { day: 1, startMin: 840, title: 'Old Weekly', location: '' });
 
+var nativeDisplay = ics.nextDisplayEvent;
+var now = new Date(2026,7,15,14,28);
+eq('display: timed event preferred', nativeDisplay(GOOGLE,now,true).title, 'Design Review with a very long title that keeps going');
+eq('display: all-day hidden by default', nativeDisplay(GOOGLE,new Date(2026,7,15,16,0),false),null);
+var all = nativeDisplay(GOOGLE,new Date(2026,7,15,16,0),true);
+eq('display: all-day optional',all && all.allDay,true);
+eq('display: event date field',all && all.date,20260815);
+eq('display: active event retains until end',nativeDisplay(GOOGLE,new Date(2026,7,15,15,30),false).title,'Design Review with a very long title that keeps going');
 process.exit(failures ? 1 : 0);

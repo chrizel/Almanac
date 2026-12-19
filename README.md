@@ -38,12 +38,16 @@ Configure in the Pebble app settings:
   the next event moves to the bottom.
 - **Language** — English, German, French, Spanish, Italian, Portuguese, Dutch, or Hungarian.
   Sets the weekday abbreviation and the countdown wording.
-- **ICS feed URL** — paste your calendar's private ICS address to enable the event block
-  (Google Calendar: Settings → your calendar → *Secret address in iCal format*). Supports
-  daily and weekly recurring events. Leave empty to keep the center clear.
+- **Phone calendar** — enabled calendar accounts in a companion that supports Pebble's calendar/event plugin source (including recent Rockpool on Sailfish OS); grant Calendar permission when requested. Select **Phone calendars** as the calendar source; no ICS URL is needed. Open watchface settings after calendar events have loaded to tick/untick the discovered calendar names. The list is remembered even when a calendar has no upcoming events. The source exposes names only for calendars with events in its upcoming window (normally seven days); identically named calendars cannot be distinguished. Enable the required calendars in Rockpool first. By default new calendars are included; switch off 'Include newly discovered calendars' to make future calendars opt-in. Shows a timed event today or tomorrow. All-day events are hidden by default; enable 'Show all-day events' to include them when there is no timed event on that day. Calendar data stays on the phone/watch.
+- **Fixed location** — leave empty for GPS or enter a town, full UK postcode, or latitude,longitude. Town name lookup selects the first result; a postcode or coordinates avoid ambiguity.
 
-Weather comes from [Open-Meteo](https://open-meteo.com/) using the phone's location and
-refreshes every 30 minutes.
+- **iCal / ICS feed** — the default source, preserving existing iCal settings. Select iCal in Calendar source and paste an HTTPS or webcal subscription URL. Only that feed is used; the native calendar checkboxes are ignored while in this mode. The phone may request Internet permission for the feed's host. The original parser supports daily and weekly recurrence; other recurrence frequencies use only the initial start date, and TZID values assume phone-local time. Keep private URLs secret. The all-day toggle applies to both modes.
+
+Weather uses Open-Meteo and refreshes every 30 minutes; UK postcode lookup uses postcodes.io. Failed weather requests retain the previous forecast.
+
+## Test build
+
+Use a current Pebble SDK supporting emery and permissions (manifest version 2). Run `npm ci`, then `pebble build`. Install the resulting PBW using your Pebble companion app. Run `node tests/ics.test.js`, `node tests/native-calendar.test.js` and `node tests/phone-integration.test.js` for calendar and weather checks. Native calendar source support depends on the installed companion build. No watch firmware modification is needed.
 
 ## Credits
 

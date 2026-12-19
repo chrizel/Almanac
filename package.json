@@ -56,7 +56,16 @@
       "TopLeft": 25,
       "BackgroundColor": 26,
       "ForegroundColor": 27,
-      "SwapBlocks": 28
+      "SwapBlocks": 28,
+      "WeatherLocation": 29,
+      "CalendarEnabled": 30,
+      "EVENT_DATE": 31,
+      "EVENT_ALL_DAY": 32,
+      "EVENT_END": 33,
+      "CalendarChoices": 34,
+      "CalendarIncludeNew": 35,
+      "ShowAllDay": 36,
+      "CalendarSource": 37
     },
     "resources": {
       "media": [
@@ -97,6 +106,35 @@
           "characterRegex": "[0-9: ]"
         }
       ]
-    }
+    },
+    "usesPermissions": [
+      {
+        "name": "Calendar",
+        "reason": "Show upcoming events from your phone calendar.",
+        "required": false
+      },
+      {
+        "name": "Location",
+        "reason": "Get weather for your current location.",
+        "required": false
+      },
+      {
+        "name": "Health",
+        "reason": "Show optional steps or heart rate.",
+        "required": false
+      },
+      {
+        "name": "Internet",
+        "parameters": {
+          "domains": [
+            "api.open-meteo.com",
+            "geocoding-api.open-meteo.com",
+            "api.postcodes.io"
+          ]
+        },
+        "reason": "Look up weather and your selected place.",
+        "required": false
+      }
+    ]
   }
 }

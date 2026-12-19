@@ -40,6 +40,9 @@ extern uint32_t MESSAGE_KEY_EVENT_DAY;
 extern uint32_t MESSAGE_KEY_EVENT_START_MIN;
 extern uint32_t MESSAGE_KEY_EVENT_TITLE;
 extern uint32_t MESSAGE_KEY_EVENT_LOCATION;
+extern uint32_t MESSAGE_KEY_EVENT_DATE;
+extern uint32_t MESSAGE_KEY_EVENT_ALL_DAY;
+extern uint32_t MESSAGE_KEY_EVENT_END;
 extern uint32_t MESSAGE_KEY_Language;
 extern uint32_t MESSAGE_KEY_TopLeft;
 extern uint32_t MESSAGE_KEY_BackgroundColor;
@@ -191,6 +194,8 @@ typedef struct {
   int16_t start_min;   // minutes since midnight
   char title[28];
   char location[28];
+  uint32_t end_epoch;
+  bool all_day;
 } EventCache;
 
 static EventCache s_event;
@@ -308,7 +313,12 @@ static int32_t tomorrow_civil_date() {
 #ifdef DEMO
   return DEMO_TODAY + 1;
 #else
-  time_t n = time(NULL) + 86400;
+  time_t n = time(NULL);
+  struct tm tomorrow = *localtime(&n);
+  tomorrow.tm_mday += 1;
+  tomorrow.tm_hour = 12;
+  tomorrow.tm_isdst = -1;
+  n = mktime(&tomorrow);
   return yyyymmdd(localtime(&n));
 #endif
 }
@@ -517,6 +527,9 @@ static void battery_handler(BatteryChargeState state) {
 
 static void event_update_proc(Layer *layer, GContext *ctx) {
   if (s_event.civil_date == 0) return;
+#ifndef DEMO
+  if (s_event.end_epoch && time(NULL) >= (time_t)s_event.end_epoch) return;
+#endif
 
   int day;
   if (s_event.civil_date == today_civil_date()) {
@@ -532,9 +545,12 @@ static void event_update_proc(Layer *layer, GContext *ctx) {
 
   char when[40];
   int l = lang();
-  if (day == 0) {
+  if (s_event.all_day) {
+    if (day == 0) snprintf(when, sizeof(when), "ALL DAY");
+    else snprintf(when, sizeof(when), "%s · ALL DAY", STR_TOMORROW[l]);
+  } else if (day == 0) {
     int d = s_event.start_min - now_minutes();
-    if (d < -5) return;  // passed; hidden until the next JS refresh replaces it
+    if (!s_event.end_epoch && d < -5) return;  // passed; hidden until the next JS refresh replaces it
     if (d <= 0) {
       snprintf(when, sizeof(when), "%s \xC2\xB7 %s", timebuf, STR_NOW[l]);
     } else {
@@ -818,6 +834,12 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
     memset(&s_event, 0, sizeof(s_event));
     if (day == 0 || day == 1) {
       s_event.civil_date = day == 0 ? today_civil_date() : tomorrow_civil_date();
+      Tuple *date_t = dict_find(iterator, MESSAGE_KEY_EVENT_DATE);
+      Tuple *end_t = dict_find(iterator, MESSAGE_KEY_EVENT_END);
+      Tuple *all_t = dict_find(iterator, MESSAGE_KEY_EVENT_ALL_DAY);
+      if (date_t) s_event.civil_date = date_t->value->int32;
+      if (end_t) s_event.end_epoch = end_t->value->uint32;
+      if (all_t) s_event.all_day = all_t->value->int32 != 0;
       Tuple *start_t = dict_find(iterator, MESSAGE_KEY_EVENT_START_MIN);
       Tuple *title_t = dict_find(iterator, MESSAGE_KEY_EVENT_TITLE);
       Tuple *loc_t = dict_find(iterator, MESSAGE_KEY_EVENT_LOCATION);
